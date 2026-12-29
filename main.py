@@ -3,16 +3,16 @@ import logging
 import sys
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date
+from queue import Empty, SimpleQueue
 from threading import Event
 from time import monotonic
-from tkinter import StringVar, Tk, messagebox, ttk
+from tkinter import BooleanVar, StringVar, Tk, messagebox, ttk
 from typing import Callable
 
-from slots import AmbiguousSlot, Doctor, select_slot
+from slots import AmbiguousSlot, Doctor
 
 
 logger = logging.getLogger(__name__)
-POLL_SECONDS = 1
 NAVIGATION_TIMEOUT = 8
 
 
@@ -51,12 +51,23 @@ def probe() -> int:
         names = [row.value.name for row in doctor_rows(page.section)]
         print("\n".join(names) if names else "当前没有识别到医生或门诊条目。")
     elif page.title == DATES:
+        from wechat import refresh_button, release_hints
+
+        print("唯一可用刷新按钮：", "有" if refresh_button(page) else "未识别")
         rows = date_rows(page.section, date.today())
+        hints = release_hints(page.section, date.today())
+        for day, times in sorted(hints.items()):
+            print(day, "放号提示", " / ".join(t.strftime("%H:%M") for t in sorted(times)))
         for row in rows:
             state = "可预约" if row.value.available else "已约满"
-            print(f"{row.value.day.isoformat()}  {state}  {row.value.details}")
-        if not rows:
+            print(row.value.day, state)
+        if not rows and not hints:
             print("当前没有识别到日期条目。")
+    else:
+        from wechat import TIMES, time_buttons
+
+        if page.title == TIMES:
+            print("可识别的启用时段：", [label for _, label, _ in time_buttons(page.section)])
     return 0
 
 
@@ -99,28 +110,6 @@ def open_doctor_page(window: int, doctor: Doctor, stop: Event) -> str:
     return "请查看微信，确认是否打开了日期页。"
 
 
-def watch_dates(window: int, preferences: tuple[date, ...], stop: Event) -> str:
-    from wechat import DATES, TIMES, PageError, appointment_page, date_rows, open_date
-
-    section_id = None
-    while not stop.is_set():
-        page = appointment_page(window)
-        if page is None or page.title != DATES:
-            raise PageError("当前未识别到该微信窗口中的「选择就诊日期」页。")
-        current_id = page.section.runtime_id
-        if not current_id or (section_id is not None and current_id != section_id):
-            raise PageError("日期页已变化，请重新核对预约对象并开始查号。")
-        section_id = current_id
-        rows = date_rows(page.section, date.today())
-        slot = select_slot([row.value for row in rows], preferences)
-        if slot and open_date(window, section_id, slot, preferences, stop):
-            if wait_for_page(window, TIMES, stop, slot.day):
-                return f"已打开 {slot.day.isoformat()} 的预约入口，请在微信选择时间。"
-            return "已触发预约入口，请查看微信页面。"
-        stop.wait(POLL_SECONDS)
-    return "已停止。"
-
-
 class AssistantWindow:
     def __init__(self, root: Tk) -> None:
         self.root = root
@@ -132,6 +121,12 @@ class AssistantWindow:
         self.doctor = StringVar()
         self.first = StringVar()
         self.backup = StringVar()
+        self.scheduled = BooleanVar()
+        self.refresh = BooleanVar()
+        self.release = StringVar(value="20:00")
+        self.preferred = StringVar()
+        self.updates: SimpleQueue[str] = SimpleQueue()
+        self.settings = []
         self.status = StringVar(value="在电脑微信打开「选择医生」页，或直接打开日期页。")
 
         root.title("SlotSentinel 挂号助手")
@@ -148,11 +143,31 @@ class AssistantWindow:
         self.read_button.grid(row=0, column=2, sticky="ew")
         for row, label, variable in ((1, "首选日期", self.first), (2, "备选日期", self.backup)):
             ttk.Label(panel, text=label).grid(row=row, column=0, sticky="w", pady=(8, 0))
-            ttk.Entry(panel, textvariable=variable).grid(row=row, column=1, sticky="ew", pady=(8, 0))
+            entry = ttk.Entry(panel, textvariable=variable)
+            entry.grid(row=row, column=1, sticky="ew", pady=(8, 0))
+            self.settings.append(entry)
         ttk.Label(panel, text="YYYY-MM-DD").grid(row=1, column=2, sticky="w", pady=(8, 0))
 
+        timed = ttk.Checkbutton(panel, text="今日定时", variable=self.scheduled, command=self.sync_mode)
+        timed.grid(row=3, column=0, sticky="w", pady=(8, 0))
+        self.release_entry = ttk.Entry(panel, textvariable=self.release)
+        self.release_entry.grid(row=3, column=1, sticky="ew", pady=(8, 0))
+        ttk.Label(panel, text="HH:MM  页面优先").grid(row=3, column=2, sticky="w", pady=(8, 0))
+        self.refresh_box = ttk.Checkbutton(
+            panel, text="到点无号时尝试刷新一次（仅限挂号页内明确的刷新按钮）", variable=self.refresh
+        )
+        self.refresh_box.grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Label(panel, text="时段开始").grid(row=5, column=0, sticky="w", pady=(8, 0))
+        preferred = ttk.Entry(panel, textvariable=self.preferred)
+        preferred.grid(row=5, column=1, sticky="ew", pady=(8, 0))
+        ttk.Label(panel, text="HH:MM  可留空").grid(row=5, column=2, sticky="w", pady=(8, 0))
+        ttk.Label(panel, text="填写时段后将尝试点选对应时段。请在微信核对并完成预约。").grid(
+            row=6, column=0, columnspan=3, sticky="w", pady=(8, 0)
+        )
+        self.settings.extend([timed, self.release_entry, self.refresh_box, preferred])
+        self.sync_mode()
         buttons = ttk.Frame(panel)
-        buttons.grid(row=3, column=0, columnspan=3, sticky="w", pady=(14, 0))
+        buttons.grid(row=7, column=0, columnspan=3, sticky="w", pady=(14, 0))
         self.open_button = ttk.Button(buttons, text="打开医生日期页", command=self.navigate)
         self.open_button.pack(side="left", padx=(0, 8))
         self.start_button = ttk.Button(buttons, text="开始查号", command=self.start)
@@ -160,11 +175,17 @@ class AssistantWindow:
         self.stop_button = ttk.Button(buttons, text="停止", command=self.cancel, state="disabled")
         self.stop_button.pack(side="left")
         ttk.Label(panel, textvariable=self.status, wraplength=440).grid(
-            row=4, column=0, columnspan=3, sticky="w", pady=(12, 0)
+            row=8, column=0, columnspan=3, sticky="w", pady=(12, 0)
         )
+
+    def sync_mode(self) -> None:
+        state = "normal" if self.scheduled.get() else "disabled"
+        self.release_entry.configure(state=state)
+        self.refresh_box.configure(state=state)
 
     def launch(self, task: Callable, done: Callable, status: str) -> None:
         self.stop.clear()
+        self.updates = SimpleQueue()
         self.status.set(status)
         self.set_busy(True)
         self.future = self.worker.submit(self.run_task, task)
@@ -182,13 +203,21 @@ class AssistantWindow:
             pythoncom.CoUninitialize()
 
     def receive(self, done: Callable) -> None:
+        while True:
+            try:
+                update = self.updates.get_nowait()
+            except Empty:
+                break
+            if not self.stop.is_set():
+                self.status.set(update)
         if not self.future.done():
             self.root.after(80, self.receive, done)
             return
         from wechat import PageError
 
+        completed, self.future = self.future, None
         try:
-            result = self.future.result()
+            result = completed.result()
         except (PageError, AmbiguousSlot) as error:
             self.status.set(str(error))
         except Exception:
@@ -200,12 +229,14 @@ class AssistantWindow:
             else:
                 done(result)
         finally:
-            self.future = None
-            self.set_busy(False)
+            if self.future is None:
+                self.set_busy(False)
 
     def set_busy(self, busy: bool) -> None:
-        for button in (self.read_button, self.open_button, self.start_button):
+        for button in (self.read_button, self.open_button, self.start_button, *self.settings):
             button.configure(state="disabled" if busy else "normal")
+        if not busy:
+            self.sync_mode()
         self.choices.configure(state="disabled" if busy else "readonly")
         self.stop_button.configure(state="normal" if busy else "disabled")
 
@@ -240,27 +271,38 @@ class AssistantWindow:
         )
 
     def start(self) -> None:
+        from monitor import Plan, Target, parse_clock, prepare, watch_dates
+
         try:
             preferences = preferences_from_input(self.first.get(), self.backup.get())
+            release = parse_clock(self.release.get()) if self.scheduled.get() else None
+            preferred = parse_clock(self.preferred.get()) if self.preferred.get().strip() else None
         except ValueError as error:
             self.status.set(str(error))
             return
-        if not messagebox.askokcancel(
-            "核对预约对象",
-            "请确认电脑微信已打开正确医生或门诊的「选择就诊日期」页。",
-            parent=self.root,
-        ):
-            return
+        plan = Plan(preferences, release, self.scheduled.get() and self.refresh.get(), preferred)
 
-        def task() -> str:
-            from wechat import DATES, PageError, appointment_page
+        def confirm(target: Target) -> None:
+            when = f"今日 {target.start:%H:%M}（{target.source}）" if target.start else "立即"
+            refresh = "不刷新"
+            if plan.refresh:
+                refresh = "无号时刷新一次" if target.can_refresh else "未找到唯一刷新按钮，可能需要手动刷新"
+            handoff = f"尝试点选 {preferred:%H:%M} 的时段" if preferred else "手动选择时段"
+            details = (f"{' / '.join(target.campuses)} · {target.doctor or '请在微信核对医生'}\n"
+                       f"日期优先顺序：{' → '.join(map(str, plan.days))}\n"
+                       f"{when}查号，{refresh}。\n{handoff}。请在微信核对就诊人和预约结果。")
+            if self.doctors and self.choices.current() >= 0:
+                selected = self.doctors[self.choices.current()].name
+                if target.doctor and selected != target.doctor:
+                    self.status.set("微信当前医生与下拉框不一致，请重新读取医生。")
+                    return
+            if not messagebox.askokcancel("确认微信中的预约对象和操作", details, parent=self.root):
+                self.status.set("已取消。")
+                return
+            self.launch(lambda: watch_dates(target, plan, self.stop, self.updates.put),
+                        self.show_result, "已确认，正在检查页面…")
 
-            page = appointment_page()
-            if page is None or page.title != DATES:
-                raise PageError("请先在电脑微信打开目标医生或门诊的「选择就诊日期」页。")
-            return watch_dates(page.window, preferences, self.stop)
-
-        self.launch(task, self.show_result, "正在读取当前日期页。重新进入日期页后请再次开始查号。")
+        self.launch(lambda: prepare(plan), confirm, "正在核对院区、医生和页面放号提示…")
 
     def show_result(self, result: str) -> None:
         self.status.set(result)
